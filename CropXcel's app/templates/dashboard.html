@@ -73,6 +73,22 @@
   </div>
   {% endif %}
   
+  {% if nutrients.nitrogen_ppm %}
+  <div class="stat-card">
+    <div class="stat-icon">
+      <i class="fas fa-flask"></i>
+    </div>
+    <div class="stat-content">
+      <div class="stat-value" id="nutrientStat">
+        N {{ nutrients.nitrogen_ppm|floatformat:0 }} / P {{ nutrients.phosphorus_ppm|floatformat:0 }} / K {{ nutrients.potassium_ppm|floatformat:0 }}
+      </div>
+      <div class="stat-label">
+        Soil Nutrients (ppm){% if nutrients.confidence %} · Confidence {{ nutrients.confidence|floatformat:1 }}{% endif %}
+      </div>
+    </div>
+  </div>
+  {% endif %}
+  
   <!-- Show field name if no other stats available -->
   {% if not field.area_ha and not latest_risk and not last_updated %}
   <div class="stat-card">
@@ -174,11 +190,46 @@
     <div class="card">
       <h3 class="pretty">
         Plot
-        <span class="hint" data-tip="A 4-month history of waterlogging ris
-        k. Farmers can spot trends: if risk is climbing, prepare drainage; if it’s falling, you’re safe to irrigate. Helps you plan day-to-day decisions."></span>
+        <span class="hint" data-tip="A 4-month history of waterlogging risk. Farmers can spot trends: if risk is climbing, prepare drainage; if it’s falling, you’re safe to irrigate. Helps you plan day-to-day decisions."></span>
       </h3>
       <div id="plotSection"></div>
     </div>
+
+    {% if nutrients.nitrogen_ppm %}
+    <div class="card">
+      <div class="card-head">
+        <div class="pretty">
+          Soil Nutrients
+          <span class="hint" data-tip="Estimates use Sentinel-2 indices gathered over the last {{ nutrients.window_days|default:'45' }} days."></span>
+        </div>
+        {% if nutrients_file %}
+        <a class="btn btn-ghost" href="{{ nutrients_file }}" target="_blank" rel="noopener">
+          <i class="fas fa-download"></i> JSON
+        </a>
+        {% endif %}
+      </div>
+      <div class="nutrient-grid">
+        <div class="nutrient-chip status-{{ nutrients.nitrogen_status|default:'optimal' }}">
+          <h4>Nitrogen</h4>
+          <p class="value">{{ nutrients.nitrogen_ppm|floatformat:1 }} ppm</p>
+          <p class="status">{{ nutrients.nitrogen_status|title }}</p>
+        </div>
+        <div class="nutrient-chip status-{{ nutrients.phosphorus_status|default:'optimal' }}">
+          <h4>Phosphorus</h4>
+          <p class="value">{{ nutrients.phosphorus_ppm|floatformat:1 }} ppm</p>
+          <p class="status">{{ nutrients.phosphorus_status|title }}</p>
+        </div>
+        <div class="nutrient-chip status-{{ nutrients.potassium_status|default:'optimal' }}">
+          <h4>Potassium</h4>
+          <p class="value">{{ nutrients.potassium_ppm|floatformat:1 }} ppm</p>
+          <p class="status">{{ nutrients.potassium_status|title }}</p>
+        </div>
+      </div>
+      <p class="nutrient-meta">
+        Confidence {{ nutrients.confidence|floatformat:2 }} · {{ nutrients.images_used }} scenes · Composite {{ nutrients.composite_end }}
+      </p>
+    </div>
+    {% endif %}
   </div>
 </div>
 
@@ -198,6 +249,7 @@
       "HOTSPOTS": "{{ hotspots_url }}?v={{ job.id|default:'1' }}",  
       "PROBE_BIN": "{{ probe_bin|default:''|escapejs }}",
       "PROBE_META": "{{ probe_meta|default:''|escapejs }}",
+      "NUTRIENTS_URL": "{{ nutrients_file|default:''|escapejs }}",
       "FIELD_ID": {{ field.id|default:"0" }}
     }
   </script>

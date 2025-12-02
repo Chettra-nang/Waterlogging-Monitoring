@@ -68,6 +68,32 @@ CropXcel provides **early warning systems for Cambodian farmers** to combat wate
 5. **Access the dashboard:**
    Open [http://127.0.0.1:8000/dashboard/](http://127.0.0.1:8000/dashboard/)
 
+### Earth Engine configuration
+- The Django app now **defers Google Earth Engine (GEE) initialization** until it is actually used so the server can boot even without credentials.
+- Before triggering any analysis/export views, configure the project you have access to:
+  ```bash
+  export EE_PROJECT="your-earth-engine-project"
+  # optional, for service accounts:
+  export EE_SERVICE_ACCOUNT="service-account@project.iam.gserviceaccount.com"
+  export GOOGLE_APPLICATION_CREDENTIALS="/path/to/service-account-key.json"
+  ```
+- If no custom values are provided the code falls back to the shared demo project (`angelic-edition-466705-r8`), which may not be accessible to your account and will raise a descriptive runtime error when analysis functions are invoked.
+
+### Environment variables
+- `DJANGO_SECRET_KEY` – standard Django secret used for session signing. Generate once (`python -c "import secrets; print(secrets.token_urlsafe())"`).
+- `DEBUG` – set to `0`/`1` depending on whether you want Django debug features locally.
+- `EE_PROJECT`, `EE_SERVICE_ACCOUNT`, `GOOGLE_APPLICATION_CREDENTIALS` – configure Earth Engine access (see above).
+- `DATABASE_URL` – optional; defaults to SQLite but you can point at Postgres for multi-user testing.
+
+### Media outputs
+- Artifacts are stored per field under `media/fields/field_<id>/...` (subfolders for `stacks`, `timeseries`, `overlays`, `hotspots`, `probes`, and `rasters`). This keeps each farmer's assets grouped together.
+- Legacy folders like `media/overlays` or `media/timeseries` are still read for backwards compatibility, but new exports always land inside the per-field folders.
+
+### Soil nutrient estimation
+- Every run now pulls a Sentinel-2 composite (last 45 days by default) and derives NDVI/NDRE/NDWI indices.
+- Heuristic regressions convert those indices into estimated Nitrogen/Phosphorus/Potassium values (ppm) plus confidence scores based on scene count.
+- Outputs are stored under `media/fields/field_<id>/nutrients/` as JSON and surfaced in the dashboard as a Soil Nutrients card.
+
 ## Folder Structure
 - `analysis/` - Waterlogging risk engine and insights calculation
 - `app_core/` - Django app logic, models, views, serializers

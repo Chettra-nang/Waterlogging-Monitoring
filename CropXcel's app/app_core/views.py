@@ -34,7 +34,138 @@ from analysis.weather import get_forecast_for_field
 from .forms import SignupForm
 
 # New: local geodesic area (no GEE)
-from shapely.geometry import shape as shp_shape  
+from shapely.geometry import shape as shp_shape
+
+from app_core.utils.media import (
+    candidate_media_paths,
+    ensure_field_media_subdir,
+    field_media_dir,
+    media_root_path,
+    media_url_from_path,
+)
+
+
+def _bounds_are_valid(bounds) -> bool:
+    try:
+        if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
+            return False
+        sw, ne = bounds
+        if len(sw) != 2 or len(ne) != 2:
+            return False
+        float(sw[0])
+        float(sw[1])
+        float(ne[0])
+        float(ne[1])
+        return True
+    except Exception:
+        return False
+
+
+def _bounds_from_geom(geom) -> list:
+    try:
+        geom_obj = shp_shape(geom["geometry"]) if isinstance(geom, dict) and geom.get("type") == "Feature" else shp_shape(geom)
+        minx, miny, maxx, maxy = geom_obj.bounds
+        return [[float(miny), float(minx)], [float(maxy), float(maxx)]]
+    except Exception:
+        return [[0.0, 0.0], [0.0, 0.0]]
+
+
+def _count_hotspots_from_file(path: Path) -> int:
+    if not path or not path.exists():
+        return 0
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return len(data.get("features") or [])
+    except Exception:
+        return 0
+
+
+def _load_hotspots_count(job, field_id: int) -> int:
+    result = job.result or {}
+    if "hotspots_count" in result:
+        try:
+            return int(result.get("hotspots_count") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    hotspots_ref = result.get("hotspots_url")
+    for candidate in candidate_media_paths(hotspots_ref):
+        count = _count_hotspots_from_file(candidate)
+        if count:
+            return count
+
+    search_dirs = [
+        field_media_dir(field_id) / "hotspots",
+        media_root_path() / "hotspots",
+    ]
+    for base in search_dirs:
+        if not base.exists():
+            continue
+        matches = sorted(base.glob("hotspots_*.geojson"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for match in matches:
+            count = _count_hotspots_from_file(match)
+            if count:
+                return count
+    return 0
+
+
+def _resolve_timeseries_csv(job, field_id: int) -> str | None:
+    result = job.result or {}
+    direct = result.get("timeseries_path")
+    if direct and os.path.exists(direct):
+        return direct
+
+    for candidate in candidate_media_paths(result.get("timeseries_file")):
+        if candidate.exists():
+            return str(candidate)
+
+    ts_dirs = [
+        field_media_dir(field_id) / "timeseries",
+        media_root_path() / "timeseries",
+    ]
+    for base in ts_dirs:
+        if not base.exists():
+            continue
+        matches = sorted(base.glob(f"timeseries_field_{field_id}_*.csv"),
+                         key=lambda p: p.stat().st_mtime,
+                         reverse=True)
+        if matches:
+            return str(matches[0])
+
+    return None
+
+
+def _satellite_capture_info(stack_path: str | None) -> tuple[str | None, int | None]:
+    if not stack_path:
+        return None, None
+    meta_path = f"{stack_path}.meta.json"
+    if not os.path.exists(meta_path):
+        return None, None
+    try:
+        with open(meta_path, "r", encoding="utf-8") as fh:
+            meta_data = json.load(fh)
+    except Exception as exc:
+        print(f"Could not read satellite metadata: {exc}")
+        return None, None
+
+    capture = (
+        meta_data.get("acq_local")
+        or meta_data.get("event_end")
+        or meta_data.get("acq_utc")
+        or meta_data.get("event_end_utc")
+    )
+    formatted = None
+    if capture:
+        for fmt in ("%Y-%m-%d", "%Y/%m/%d"):
+            try:
+                formatted = datetime.strptime(capture, fmt).strftime("%b %d, %Y")
+                break
+            except ValueError:
+                continue
+
+    return formatted, meta_data.get("event_count")
+
 
 # app_core/views.py
 @require_http_methods(["POST"])
@@ -113,8 +244,7 @@ def aoi_upload(request):
             field.save(update_fields=["name"])
 
         # --- Export stack (same as before) ---
-        stacks_dir = Path(settings.MEDIA_ROOT) / "stacks"
-        stacks_dir.mkdir(parents=True, exist_ok=True)
+        stacks_dir = ensure_field_media_subdir(field.id, "stacks")
         tif_path = stacks_dir / f"stack_field_{field.id}_{ts}.tif"
         tif_exported = None
         try:
@@ -130,13 +260,12 @@ def aoi_upload(request):
         job.save(update_fields=["result"])
 
         # --- Export time-series (same as before) ---
-        ts_dir = Path(settings.MEDIA_ROOT) / "timeseries"
-        ts_dir.mkdir(parents=True, exist_ok=True)
+        ts_dir = ensure_field_media_subdir(field.id, "timeseries")
         stamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
         ts_csv = ts_dir / f"timeseries_field_{field.id}_{stamp}.csv"
         export_s1_timeseries(geom_geojson=field.geom, out_csv=str(ts_csv), tz="Asia/Phnom_Penh")
 
-        timeseries_file = (settings.MEDIA_URL.rstrip("/") + f"/timeseries/{ts_csv.name}")
+        timeseries_file = media_url_from_path(ts_csv)
         timeseries_path = str(ts_csv)
         job.result = {
             **(job.result or {}),
@@ -347,10 +476,7 @@ class FieldViewSet(viewsets.ModelViewSet):
         end = request.data.get("end")
         step_days = int(request.data.get("step_days", 10))
         orbit = request.data.get("orbit")
-        media_root = Path(getattr(settings, "MEDIA_ROOT", "media"))
-        media_url  = getattr(settings, "MEDIA_URL", "/media/")
-        ts_dir = media_root / "timeseries"
-        ts_dir.mkdir(parents=True, exist_ok=True)
+        ts_dir = ensure_field_media_subdir(field.id, "timeseries")
         stamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
         fname = f"timeseries_field_{field.id}_{stamp}.csv"
         csv_path = ts_dir / fname
@@ -366,8 +492,7 @@ class FieldViewSet(viewsets.ModelViewSet):
             )
         except Exception as e:
             return Response({"ok": False, "error": f"GEE export failed: {e}"}, status=400)
-        csv_rel = f"timeseries/{fname}"
-        csv_url = (media_url.rstrip("/") + "/" + csv_rel).replace("//", "/")
+        csv_url = media_url_from_path(csv_path)
         return Response({"ok": True, "csv_file": fname, "csv_url": csv_url}, status=200)
 
 @login_required
@@ -434,7 +559,9 @@ def dashboard(request, field_id: int):
         """
         return remember(HttpResponse(html))
 
-    bounds = job.result.get("bounds") or [[...],[...]]
+    bounds = job.result.get("bounds")
+    if not _bounds_are_valid(bounds):
+        bounds = _bounds_from_geom(field.geom)
     # build insights HTML parts
     # Resolve insights CSV from the saved timeseries path (preferred) or fallbacks
     insights_csv = job.result.get("timeseries_path") \
@@ -451,65 +578,21 @@ def dashboard(request, field_id: int):
 
     # Build context for stats bar
     latest_risk = "Unknown"
-    problem_areas_count = 0
     last_updated = "Never"
-    
-    # Calculate latest risk from insights data
-    insights_csv = job.result.get("timeseries_path") or job.result.get("insights_csv_path")
-    if insights_csv and os.path.exists(insights_csv):
+
+    timeseries_csv = _resolve_timeseries_csv(job, field.id) or job.result.get("insights_csv_path")
+    if timeseries_csv and os.path.exists(timeseries_csv):
         try:
             import pandas as pd
-            df = pd.read_csv(insights_csv)
+            df = pd.read_csv(timeseries_csv)
             if not df.empty and 'level' in df.columns:
-                latest_risk = df.iloc[-1]['level'] if 'level' in df.columns else latest_risk
+                latest_risk = df.iloc[-1]['level']
         except Exception:
             pass
-    
-    # Get problem areas count from job result (if available) or count from GeoJSON file
-    problem_areas_count = 0
-    
-    # First try to get from job result
-    if job.result and "hotspots_count" in job.result:
-        problem_areas_count = job.result.get("hotspots_count", 0)
-    
-    # If not available, try to read from GeoJSON file
-    if problem_areas_count == 0:
-        hotspots_url = job.result.get("hotspots_url") if job.result else None
-        if hotspots_url:
-            try:
-                import json
-                # Handle both /media/hotspots/file.geojson and media/hotspots/file.geojson
-                hotspots_path = hotspots_url.lstrip("/")
-                full_hotspots_path = os.path.join(settings.MEDIA_ROOT, hotspots_path)
-                
-                if os.path.exists(full_hotspots_path):
-                    with open(full_hotspots_path, 'r') as f:
-                        hotspots_data = json.load(f)
-                        if 'features' in hotspots_data:
-                            problem_areas_count = len(hotspots_data['features'])
-                else:
-                    # Try alternative path construction
-                    alt_path = os.path.join(settings.MEDIA_ROOT, hotspots_url.lstrip("/media/"))
-                    if os.path.exists(alt_path):
-                        with open(alt_path, 'r') as f:
-                            hotspots_data = json.load(f)
-                            if 'features' in hotspots_data:
-                                problem_areas_count = len(hotspots_data['features'])
-            except Exception as e:
-                # Try to find the most recent hotspots file as fallback
-                try:
-                    hotspots_dir = os.path.join(settings.MEDIA_ROOT, "hotspots")
-                    if os.path.exists(hotspots_dir):
-                        hotspot_files = [f for f in os.listdir(hotspots_dir) if f.startswith("hotspots_") and f.endswith(".geojson")]
-                        if hotspot_files:
-                            # Get the most recent file
-                            latest_file = max(hotspot_files, key=lambda f: os.path.getmtime(os.path.join(hotspots_dir, f)))
-                            with open(os.path.join(hotspots_dir, latest_file), 'r') as f:
-                                hotspots_data = json.load(f)
-                                if 'features' in hotspots_data:
-                                    problem_areas_count = len(hotspots_data['features'])
-                except Exception:
-                    pass
+
+    problem_areas_count = _load_hotspots_count(job, field.id)
+    nutrients = (job.result or {}).get("nutrients") or {}
+    nutrient_file = (job.result or {}).get("nutrients_file")
     
     # Get last updated time
     if job.finished_at:
@@ -517,36 +600,9 @@ def dashboard(request, field_id: int):
         last_updated = timesince(job.finished_at) + " ago"
 
     # Get satellite capture date from metadata
-    satellite_capture_date = None
-    satellite_event_count = None
-    if job.result and job.result.get("stack_path"):
-        stack_path = job.result.get("stack_path")
-        meta_path = str(stack_path) + ".meta.json"
-        try:
-            if os.path.exists(meta_path):
-                with open(meta_path, 'r') as f:
-                    meta_data = json.load(f)
-                    # Prefer locally-adjusted acquisition date, fallback to UTC fields
-                    satellite_capture_date = (
-                        meta_data.get("acq_local")
-                        or meta_data.get("event_end")
-                        or meta_data.get("acq_utc")
-                        or meta_data.get("event_end_utc")
-                    )
-                    satellite_event_count = meta_data.get("event_count")
-
-                    # Format the date nicely if available
-                    if satellite_capture_date:
-                        from datetime import datetime
-                        for fmt in ("%Y-%m-%d", "%Y/%m/%d"):
-                            try:
-                                capture_dt = datetime.strptime(satellite_capture_date, fmt)
-                                satellite_capture_date = capture_dt.strftime("%b %d, %Y")
-                                break
-                            except ValueError:
-                                continue
-        except Exception as e:
-            print(f"Could not read satellite metadata: {e}")
+    satellite_capture_date, satellite_event_count = _satellite_capture_info(
+        (job.result or {}).get("stack_path")
+    )
 
     ctx = {
     "job_id": job.id,
@@ -562,6 +618,8 @@ def dashboard(request, field_id: int):
     "last_updated": last_updated,
     "satellite_capture_date": satellite_capture_date,
     "satellite_event_count": satellite_event_count,
+    "nutrients": nutrients,
+    "nutrients_file": nutrient_file,
     }
     resp = render(request, "dashboard.html", ctx)
     return remember(resp)
@@ -579,26 +637,7 @@ def field_insights_api(request, field_id: int):
         raise Http404("No completed analysis for this field yet.")
 
     # 1) Preferred: the stored full path
-    ts_path = job.result.get("timeseries_path")
-
-    # 2) Fallback: try MEDIA_ROOT + relative
-    if not ts_path or not os.path.exists(ts_path):
-        rel = (job.result.get("timeseries_file") or "").lstrip("/")
-        if rel.startswith("media/"):
-            rel = rel[6:]
-        candidate = os.path.join(settings.MEDIA_ROOT, rel)
-        if rel and os.path.exists(candidate):
-            ts_path = candidate
-
-    # 3) Fallback: pick the newest CSV that matches this field
-    if (not ts_path) or (not os.path.exists(ts_path)):
-        ts_dir = os.path.join(settings.MEDIA_ROOT, "timeseries")
-        if os.path.isdir(ts_dir):
-            import glob
-            pattern = os.path.join(ts_dir, f"timeseries_field_{field_id}_*.csv")
-            matches = sorted(glob.glob(pattern), reverse=True)
-            if matches:
-                ts_path = matches[0]
+    ts_path = _resolve_timeseries_csv(job, field_id)
 
     if not ts_path or not os.path.exists(ts_path):
         # return empty UI instead of 404, so the page stays usable
@@ -628,13 +667,19 @@ def field_insights_api(request, field_id: int):
             if os.path.exists(candidate):
                 risk_tif = candidate
 
-    # Fallback 2: pick newest risk_*.tif under MEDIA_ROOT/overlays
+    # Fallback 2: pick newest risk_*.tif under per-field or legacy overlays
     if (not risk_tif) or (not os.path.exists(risk_tif)):
-        import glob
-        ov_dir = os.path.join(settings.MEDIA_ROOT, "overlays")
-        matches = sorted(glob.glob(os.path.join(ov_dir, f"risk_field_{field_id}_*.tif")), reverse=True)
+        search_dirs = [
+            field_media_dir(field_id) / "rasters",
+            field_media_dir(field_id) / "overlays",
+            media_root_path() / "overlays",
+        ]
+        matches = []
+        for base in search_dirs:
+            if base.exists():
+                matches.extend(sorted(base.glob(f"risk_field_{field_id}_*.tif"), reverse=True))
         if matches:
-            risk_tif = matches[0]
+            risk_tif = str(matches[0])
 
     # Proceed only if we now have a valid path
     if risk_tif and os.path.exists(risk_tif):

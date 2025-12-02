@@ -2136,6 +2136,66 @@ th.sortable.asc::after {
   border-color: transparent transparent #0f172a transparent;
 }
 
+/* === Nutrient Card === */
+.nutrient-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.nutrient-chip {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px;
+  background: var(--surface-hover);
+  text-align: center;
+  box-shadow: var(--shadow-sm);
+}
+
+.nutrient-chip h4 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.nutrient-chip .value {
+  margin: 6px 0;
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.nutrient-chip .status {
+  margin: 0;
+  text-transform: uppercase;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--text-secondary);
+}
+
+.nutrient-chip.status-low {
+  border-color: #f97316;
+  background: rgba(249, 115, 22, 0.12);
+}
+
+.nutrient-chip.status-high {
+  border-color: #ef4444;
+  background: rgba(239, 68, 68, 0.12);
+}
+
+.nutrient-chip.status-optimal {
+  border-color: #10b981;
+  background: rgba(16, 185, 129, 0.12);
+}
+
+.nutrient-meta {
+  margin-top: 10px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
 /* === Donut SVG gradient colors === */
 .scale-donut .seg-3 { stroke: #e74c3c; }
 

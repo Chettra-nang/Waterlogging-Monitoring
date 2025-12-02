@@ -4,24 +4,64 @@ Engine functions to export Sentinel-1 stacks from Google Earth Engine.
 This file is refactored for easier reuse in Django views/tasks.
 """
 
-import os, json
-from datetime import date as _py_date, timedelta
-import ee, geemap
+import os
+import json
 from datetime import date as _py_date, datetime, timedelta
+import ee
+import geemap
 try:
     from dateutil.relativedelta import relativedelta  # optional but handy
 except Exception:
     relativedelta = None  # will fallback if missing
 
 # --- Earth Engine auth/init ---
-try:
-    ee.Initialize(project='angelic-edition-466705-r8')
-    print("[EE] Initialized with existing credentials.")
-except Exception:
-    print("[EE] Authenticating...")
-    ee.Authenticate()
-    ee.Initialize(project='angelic-edition-466705-r8')
-    print("[EE] Authenticated and initialized.")
+_EE_READY = False
+_EE_ERROR: Exception | None = None
+_DEFAULT_PROJECT = "cropxcel-480014"
+
+
+def _ensure_ee_initialized():
+    """
+    Lazily initialize Earth Engine so Django can boot even without EE access.
+    """
+    global _EE_READY, _EE_ERROR
+    if _EE_READY:
+        return True
+
+    project = os.environ.get("EE_PROJECT") or _DEFAULT_PROJECT
+    service_account = os.environ.get("EE_SERVICE_ACCOUNT")
+    sa_key = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+
+    try:
+        if service_account and sa_key:
+            credentials = ee.ServiceAccountCredentials(service_account, sa_key)
+            ee.Initialize(credentials, project=project)
+        else:
+            ee.Initialize(project=project)
+        print(f"[EE] Initialized (project={project}).")
+        _EE_READY = True
+        _EE_ERROR = None
+    except Exception as exc:
+        _EE_ERROR = exc
+        print("[EE] Initialization failed:", exc)
+        return False
+
+    return True
+
+
+def _require_ee():
+    if _ensure_ee_initialized():
+        return
+
+    raise RuntimeError(
+        (
+            "Google Earth Engine is not configured. "
+            "Set EE_PROJECT to a project you can access, or configure "
+            "EE_SERVICE_ACCOUNT + GOOGLE_APPLICATION_CREDENTIALS for a "
+            "service account. Original error: "
+            f"{_EE_ERROR}"
+        )
+    ) from _EE_ERROR
 
 # ---------------------------
 # Helpers
@@ -105,6 +145,7 @@ def export_stack_from_geom(
     Returns:
         str: path to saved .tif
     """
+    _require_ee()
     geom = ee.Geometry(geom_geojson)
 
     # Define initial time windows for satellite data search
@@ -279,6 +320,7 @@ def export_s1_timeseries(geom_geojson: dict,
     Returns:
         Path to the saved CSV.
     """
+    _require_ee()
     import pandas as _pd  # keep dependency local
 
     # ---- Defaults for start/end

@@ -12,53 +12,16 @@ from analysis.analysis import run_analysis_from_notebook
 import rasterio
 from pyproj import Geod
 from analysis.insights import classify_and_area
+from analysis.nutrients import estimate_field_nutrients
 
-
-# ----------------------- small path/url helpers -----------------------
-def _media_rel_from_url(path_or_url: str) -> str:
-    """Return a media-relative path (no leading /media/)."""
-    if not path_or_url:
-        return ""
-    rel = str(path_or_url)
-
-    media_url = getattr(settings, "MEDIA_URL", "/media/")
-    if rel.startswith(media_url):
-        rel = rel[len(media_url):]
-
-    rel = rel.lstrip("/")
-    while rel.startswith("media/"):
-        rel = rel[6:]
-    return rel
-
-
-def _fs_from_media(path_or_url: str) -> Path:
-    """Convert media-relative (or URL) to filesystem path under MEDIA_ROOT."""
-    rel = _media_rel_from_url(path_or_url)
-    return Path(getattr(settings, "MEDIA_ROOT", "media")) / rel
-
-
-def _media_urlify(path_or_url: str) -> str:
-    """Return a proper /media/... URL from any path or URL-ish input."""
-    if not path_or_url:
-        return ""
-    s = str(path_or_url)
-
-    if s.startswith(("http://", "https://")):
-        return s
-
-    try:
-        p = Path(s)
-        media_root = Path(getattr(settings, "MEDIA_ROOT", "media")).resolve()
-        if p.is_absolute():
-            try:
-                s = str(p.resolve().relative_to(media_root))
-            except Exception:
-                pass
-    except Exception:
-        pass
-
-    rel = _media_rel_from_url(s)
-    return f"{getattr(settings, 'MEDIA_URL', '/media/')}{rel}"
+from app_core.utils.media import (
+    copy_to_field_subdir,
+    field_media_dir,
+    media_root_path,
+    media_url_from_path,
+    move_to_field_subdir,
+    resolve_media_path,
+)
 
 
 # ----------------------- main task -----------------------
@@ -76,30 +39,44 @@ def run_waterlogging_analysis(job_id: int):
         field = job.field
 
         # ---------- Resolve stack ----------
-        stacks_dir = Path(getattr(settings, "MEDIA_ROOT", "media")) / "stacks"
-        stacks_dir.mkdir(parents=True, exist_ok=True)
+        media_root = media_root_path()
+        legacy_stacks_dir = media_root / "stacks"
+        legacy_stacks_dir.mkdir(parents=True, exist_ok=True)
+        field_stack_dir = field_media_dir(field.id) / "stacks"
+
+        search_dirs = [d for d in (field_stack_dir, legacy_stacks_dir) if d.exists()]
+        if not search_dirs:
+            search_dirs = [legacy_stacks_dir]
 
         # Prefer path saved on Field (if you use that), else search by field id
         tif_path = Path(getattr(field, "stack_path", "") or "")
         if not tif_path.is_file():
-            specific = sorted(
-                list(stacks_dir.glob(f"*field_{field.id}_*.tif")) +
-                list(stacks_dir.glob(f"*_{field.id}_*.tif")) +
-                list(stacks_dir.glob(f"*{field.id}*.tif")),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
+            matches: list[Path] = []
+
+            def _gather(pattern: str) -> None:
+                for base in search_dirs:
+                    for candidate in base.glob(pattern):
+                        if candidate not in matches:
+                            matches.append(candidate)
+
+            _gather(f"*field_{field.id}_*.tif")
+            _gather(f"*_{field.id}_*.tif")
+            _gather(f"*{field.id}*.tif")
+
+            specific = sorted(matches, key=lambda p: p.stat().st_mtime, reverse=True)
             if specific:
                 tif_path = specific[0]
             else:
-                # fall back to newest stack
-                cand = sorted(stacks_dir.glob("*.tif"), key=lambda p: p.stat().st_mtime, reverse=True)
-                if cand:
-                    tif_path = cand[0]
+                fallback = []
+                for base in search_dirs:
+                    fallback.extend(base.glob("*.tif"))
+                fallback = sorted(fallback, key=lambda p: p.stat().st_mtime, reverse=True)
+                if fallback:
+                    tif_path = fallback[0]
                 else:
                     raise FileNotFoundError(
                         f"No stack found for field {field.id}. "
-                        f"Put a TIF in {stacks_dir} containing 'field_{field.id}' in its name."
+                        f"Put a TIF in {legacy_stacks_dir} or fields/field_{field.id}/stacks containing 'field_{field.id}' in its name."
                     )
 
         job.message = f"Using stack: {tif_path.name}"
@@ -112,40 +89,55 @@ def run_waterlogging_analysis(job_id: int):
             stack_tif_path=str(tif_path),
         )
 
+        def _relocate_url(url_value: str, label: str, subdir: str) -> str:
+            if not url_value or url_value.startswith(("http://", "https://")):
+                return url_value or ""
+            local = resolve_media_path(url_value)
+            if not local or not local.exists():
+                raise FileNotFoundError(f"{label} missing on disk -> {local}")
+            target = move_to_field_subdir(field.id, local, subdir) or local
+            return media_url_from_path(target)
+
+        def _relocate_path_value(ref: str | Path | None, subdir: str) -> Path | None:
+            if not ref:
+                return None
+            path = resolve_media_path(ref) if not isinstance(ref, Path) else Path(ref)
+            if not path or not path.exists():
+                return None
+            return move_to_field_subdir(field.id, path, subdir) or path
+
         # ---------- Normalize outputs ----------
-        overlay_url    = _media_urlify(result.get("overlay_png_url", ""))
-        hotspots_url   = _media_urlify(result.get("hotspots_url", ""))
-        probe_bin_url  = _media_urlify(result.get("probe_bin_url", ""))
-        probe_meta_url = _media_urlify(result.get("probe_meta_url", ""))
+        overlay_url    = _relocate_url(result.get("overlay_png_url", ""), "overlay", "overlays")
+        hotspots_url   = _relocate_url(result.get("hotspots_url", ""), "hotspots", "hotspots")
+        probe_bin_url  = _relocate_url(result.get("probe_bin_url", ""), "probe bin", "probes")
+        probe_meta_url = _relocate_url(result.get("probe_meta_url", ""), "probe metadata", "probes")
 
-        risk_tif_path = result.get("risk_tif_path", "") or ""
-        risk_tif_url  = _media_urlify(result.get("risk_tif_url", "")) if risk_tif_path else ""
+        risk_target = _relocate_path_value(result.get("risk_tif_path") or result.get("risk_tif_url"), "rasters")
+        risk_tif_path = str(risk_target) if risk_target else ""
+        risk_tif_url = media_url_from_path(risk_target) if risk_target else ""
 
-        # Fallback: discover a risk_*.tif for this field/job
-        ov_dir = Path(getattr(settings, "MEDIA_ROOT", "media")) / "overlays"
-        if (not risk_tif_path) or (not Path(risk_tif_path).exists()):
-            cand = sorted(ov_dir.glob(f"risk_field_{field.id}_*.tif"), key=lambda p: p.stat().st_mtime, reverse=True)
-            if not cand:
-                cand = sorted(ov_dir.glob(f"risk_job_{job.id}_*.tif"), key=lambda p: p.stat().st_mtime, reverse=True)
-            if not cand:
-                cand = sorted(ov_dir.glob("risk_from_probe_*.tif"), key=lambda p: p.stat().st_mtime, reverse=True)
-            if not cand:
-                cand = sorted(ov_dir.glob("risk_*.tif"), key=lambda p: p.stat().st_mtime, reverse=True)
-            if cand:
-                risk_tif_path = str(cand[0])
-                risk_tif_url  = _media_urlify(risk_tif_path)
-
-        # Sanity: expected files should exist (only check local media files)
-        for label, url in [
-            ("overlay", overlay_url),
-            ("hotspots", hotspots_url),
-            ("probe_bin", probe_bin_url),
-            ("probe_meta", probe_meta_url),
-        ]:
-            if url and not url.startswith(("http://", "https://")):
-                target = _fs_from_media(url)
-                if not target.exists():
-                    raise FileNotFoundError(f"{label} missing on disk -> {target}")
+        # Fallback: discover a risk_*.tif for this field/job (search field + legacy dirs)
+        overlay_dirs = [
+            field_media_dir(field.id) / "overlays",
+            media_root_path() / "overlays",
+        ]
+        candidates: list[Path] = []
+        for base in overlay_dirs:
+            if base.exists():
+                candidates.extend(base.glob(f"risk_field_{field.id}_*.tif"))
+                candidates.extend(base.glob(f"risk_job_{job.id}_*.tif"))
+                candidates.extend(base.glob("risk_from_probe_*.tif"))
+                candidates.extend(base.glob("risk_*.tif"))
+        candidates = sorted(
+            list(dict.fromkeys(candidates)),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if (not risk_tif_path or not Path(risk_tif_path).exists()) and candidates:
+            fallback_target = _relocate_path_value(candidates[0], "rasters")
+            if fallback_target:
+                risk_tif_path = str(fallback_target)
+                risk_tif_url = media_url_from_path(fallback_target)
 
         # ---------- NEW: compute area_by_class & total_ha ----------
         area_by_class = None
@@ -173,15 +165,32 @@ def run_waterlogging_analysis(job_id: int):
         # ---------- Attach latest timeseries CSV if missing ----------
         merged = dict(job.result or {})
         if not merged.get("timeseries_path"):
-            ts_dir = Path(getattr(settings, "MEDIA_ROOT", "media")) / "timeseries"
-            if ts_dir.exists():
-                cand = sorted(ts_dir.glob(f"timeseries_field_{field.id}_*.csv"),
-                              key=lambda p: p.stat().st_mtime, reverse=True)
-                if cand:
-                    latest = cand[0]
-                    rel = latest.relative_to(Path(getattr(settings, "MEDIA_ROOT", "media")))
-                    merged["timeseries_path"] = str(latest)
-                    merged["timeseries_file"] = f"{getattr(settings, 'MEDIA_URL', '/media/')}{rel.as_posix()}"
+            ts_dirs = [
+                field_media_dir(field.id) / "timeseries",
+                media_root_path() / "timeseries",
+            ]
+            candidates = []
+            for base in ts_dirs:
+                if base.exists():
+                    candidates.extend(base.glob(f"timeseries_field_{field.id}_*.csv"))
+            candidates = sorted(candidates, key=lambda p: p.stat().st_mtime, reverse=True)
+            if candidates:
+                latest = candidates[0]
+                stored = copy_to_field_subdir(field.id, latest, "timeseries") or latest
+                merged["timeseries_path"] = str(stored)
+                merged["timeseries_file"] = media_url_from_path(stored)
+
+        # ---------- Nutrient estimation ----------
+        nutrient_payload = None
+        nutrient_file_url = None
+        try:
+            nutrients_dir = field_media_dir(field.id) / "nutrients"
+            nutrients_dir.mkdir(parents=True, exist_ok=True)
+            nutrient_path = nutrients_dir / f"nutrients_field_{field.id}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.json"
+            nutrient_payload = estimate_field_nutrients(field.geom, out_json=str(nutrient_path))
+            nutrient_file_url = media_url_from_path(nutrient_path)
+        except Exception as exc:
+            print(f"[WARN] Nutrient estimation skipped: {exc}")
 
         # ---------- Save job result ----------
         merged.update({
@@ -193,6 +202,10 @@ def run_waterlogging_analysis(job_id: int):
             "risk_tif_path": risk_tif_path,
             "risk_tif_url": risk_tif_url,
         })
+        if nutrient_payload:
+            merged["nutrients"] = nutrient_payload
+            if nutrient_file_url:
+                merged["nutrients_file"] = nutrient_file_url
         if area_by_class is not None:
             merged["area_by_class"] = area_by_class
         if total_ha is not None:
